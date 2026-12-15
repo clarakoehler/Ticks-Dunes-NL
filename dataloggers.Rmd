@@ -48,7 +48,7 @@ into stations using location and habitat. Calculate saturation deficit
 −20 °C or 10% relative humidity before retaining valid records.
 
 ```{r import-loggers, fig.width=11, fig.height=10}
-data_raw <- read.csv(here::here("data", "dataloggers_raw.csv")) %>%
+data_raw <-  readRDS(here::here("data", "dataloggers_raw.rds")) %>%
   mutate(
     date.time = round_date(
       parse_date_time(paste(date, time), "mdy HMS", tz = "UTC"), "10 minutes"

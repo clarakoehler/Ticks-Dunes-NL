@@ -1,0 +1,336 @@
+---
+title: "Ticks-Dunes-NL: Microclimate logger data and questing suitability"
+output: html_document
+params:
+  export_files: false
+---
+
+This script imports, cleans and prepare hourly station-level microclimate data 
+for spring and summer 2022 and includes the analysis of the proportion of hours 
+suitable for tick questing. 
+
+This script contributes towards the manuscript entitled: 
+Extensive grazing for temperate coastal dune restoration: implications for 
+tick-borne disease hazard 
+
+Authors: Clara F. Köhler, Anna M. Rombouts, Marieta A.H. Braks, 
+Elisabeth S. Bakker, Manoj Fonville, Hein Sprong, Helen J. Esser
+
+Prepare hourly station-level microclimate data for spring and summer 2022
+and analyse the proportion of hours suitable for tick questing.
+
+```{r setup, message=FALSE}
+library(dplyr)
+library(tidyr)
+library(forcats)
+library(ggplot2)
+library(lubridate)
+library(lme4)
+library(DHARMa)
+library(emmeans)
+
+here::i_am("scripts/dataloggers.Rmd")
+
+month_levels <- c("April", "May", "June", "July")
+habitat_levels <- c(
+  "Moss-Lichen Vegetation", "Grassland", "Heathland", "Open Scrub",
+  "Tall Scrub", "Woodland open Understory", "Woodland dense Understory"
+)
+min_questing_temp <- 7
+max_questing_sd <- 4.4
+```
+
+## Import and check logger measurements
+
+Round the recorded timestamps to the nearest 10 minutes and group loggers
+into stations using location and habitat. Calculate saturation deficit
+(`sd`) from temperature and relative humidity. Flag readings at or below
+−20 °C or 10% relative humidity before retaining valid records.
+
+```{r import-loggers, fig.width=11, fig.height=10}
+data_raw <- read.csv(here::here("data", "dataloggers_raw.csv")) %>%
+  mutate(
+    date.time = round_date(
+      parse_date_time(paste(date, time), "mdy HMS", tz = "UTC"), "10 minutes"
+    ),
+    sd = (1 - rh / 100) * 4.9463 * exp(0.0621 * temp),
+    habitat = fct_relevel(habitat, habitat_levels),
+    station = paste(location, "-", habitat)
+  ) %>%
+  select(logger_nr, location, habitat, date.time, temp, rh, sd, station)
+
+```
+
+```{r measurement-checks}
+data_raw %>%
+  count(logger_nr, date.time, name = "n_readings") %>% 
+  filter(n_readings > 1)
+
+summary(data_raw$temp)
+hist(data_raw$temp, main = "Logger temperatures", xlab = "Temperature (°C)")
+
+summary(data_raw$rh)
+hist(data_raw$rh, main = "Logger relative humidity", xlab = "Relative humidity (%)")
+
+data_raw <- data_raw %>%
+  mutate(valid = if_else(temp <= -20 | rh <= 10, "invalid", "valid", 
+                         missing = "invalid"))
+
+data_invalid <- filter(data_raw, valid == "invalid")
+nrow(data_invalid)
+
+data_raw <- filter(data_raw, valid == "valid")
+```
+
+The example shows the Tall Scrub logger readings in Zandvoort from
+the first week of the analysis window, 21–27 April 2022.
+
+```{r example-readings}
+data_raw %>% filter(date.time >= "2022-04-21" & date.time < "2022-04-28" &
+                  location=="Zandvoort" & habitat == "Tall Scrub") %>%
+  mutate(logger_nr = as.factor(logger_nr)) %>%
+  ggplot(aes(x=date.time, y=temp, color=logger_nr)) +
+  theme_bw() +
+  geom_line()
+```
+
+## Aggregate to station-hours
+
+Keep readings from 21 April through 31 July 2022 and assign them to the
+nearest hour. Station-hour summaries use all available readings, including
+hours with readings from only one logger. Exclude hours whose temperature
+or humidity range exceeds the respective 95th percentile plus 1.5 times
+the interquartile range.
+
+```{r station-hours, fig.width=10, fig.height=9}
+data <- data_raw %>%
+  filter(date.time >= "2022-04-21", date.time < "2022-08-01") %>%
+  mutate(date.time.h = round_date(date.time, "1 hour"))
+count(data, location, habitat)
+
+stations <- data %>%
+  group_by(station, date.time.h) %>%
+  summarise(
+    habitat = first(habitat),
+    location = first(location),
+    across(c(temp, rh, sd), list(mean = mean, max = max, min = min),
+           .names = "{.fn}.{.col}"),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    temp.range = max.temp - min.temp,
+    rh.range = max.rh - min.rh,
+    sd.range = max.sd - min.sd
+  )
+
+range_cutoff <- function(x) {
+  quantile(x, 0.95) + 1.5 * IQR(x)
+}
+
+stations <- stations |> 
+  mutate(converged = if_else(
+    temp.range <= range_cutoff(temp.range) & rh.range <= range_cutoff(rh.range), 
+    "valid", "invalid", missing = "error"))
+
+station_exclusions <- stations |>
+  group_by(location, habitat) |>
+  summarise(hours = n(), removed = sum(converged == "invalid"), .groups = "drop") |>
+  mutate(percent = 100 * removed / hours)
+
+ggplot(station_exclusions, aes(x = removed, y = fct_rev(habitat))) +
+  geom_col(fill = "#B85C38", width = 0.7) +
+  geom_text(aes(label = sprintf("%d (%.1f%%)", removed, percent)), hjust = -0.1) +
+  facet_grid(location ~ ., scales = "free_y", space = "free_y") +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.3))) +
+  labs(title = sprintf("%d of %d station-hours exceeded the range limits",
+                       sum(station_exclusions$removed), sum(station_exclusions$hours)),
+       subtitle = "Each hour counts once if temperature, humidity or both exceeded the range limit.",
+       x = "Hours removed (% of observed hours at each station)", y = NULL) +
+  theme_minimal()
+
+stations <- stations |> filter(converged == "valid")
+```
+
+## Classify questing suitability
+
+A station-hour is suitable when neither threshold is crossed. The temperature
+threshold is below 7 °C and the saturation deficit threshold is above 4.4.
+
+```{r classify-suitability}
+stations <- stations %>%
+  mutate(
+    month = factor(month(date.time.h), levels = 4:7, labels = month_levels),
+    Date = as.Date(date.time.h),
+    too_cold = as.integer(coalesce(mean.temp < min_questing_temp, FALSE)),
+    too_dry = as.integer(coalesce(mean.sd > max_questing_sd, FALSE)),
+    suitable = as.integer(too_cold == 0 & too_dry == 0),
+    hour = hour(date.time.h),
+    yday = yday(date.time.h)
+  )
+
+habitat_colors <- c(
+  "Moss-Lichen Vegetation" = "#88c999",
+  "Grassland" = "#c5cf5a",
+  "Heathland" = "#9c6ecb",
+  "Open Scrub" = "#b58c4e",
+  "Tall Scrub" = "#a06a2f",
+  "Woodland open Understory" = "#2c6e49",
+  "Woodland dense Understory" = "#1b4d3e"
+)
+```
+
+```{r monthly-suitability, fig.width=11, fig.height=5}
+monthly_suitability_plot <- stations %>% group_by(month, hour, habitat) %>%
+  summarise(perc_suitable = 100 * mean(suitable), .groups = "drop") %>%
+  ggplot(aes(x = hour, y = perc_suitable, color = habitat, fill = habitat)) +
+  geom_smooth(method = "loess", alpha = 0.2) +
+  geom_point()+
+  scale_color_manual(values = habitat_colors) +
+  scale_fill_manual(values = habitat_colors) +
+  labs(x = "Hour of Day",
+       y = "Questing Suitability (%)",
+       color = "Microhabitat Type",
+       fill = "Microhabitat Type") +
+  coord_cartesian(ylim = c(0, 100))+
+  theme_bw(base_size = 11)+
+  theme(legend.position = "top")+
+  facet_wrap(~month, nrow = 1)
+
+monthly_suitability_plot
+```
+
+## Model suitability by habitat
+
+Fit a binomial mixed model with habitat as a fixed effect and location as a
+random intercept. Estimated marginal means are shown on the probability
+scale, and pairwise habitat comparisons use Tukey adjustment.
+
+```{r fit-model}
+glm.time <- glmer(suitable ~ habitat + (1 | location), data = stations, family = binomial)
+summary(glm.time)
+```
+
+```{r model-diagnostics}
+plot(glm.time)
+sim.res <- simulateResiduals(fittedModel = glm.time, plot = FALSE)
+testDispersion(sim.res, plot = FALSE)
+plot(sim.res)
+```
+
+```{r habitat-predictions, fig.width=9, fig.height=5}
+emm <- emmeans(glm.time, ~ habitat, type = "response")
+cld_df <- multcomp::cld(emm, adjust = "sidak", alpha = 0.05, Letters = letters, type = "response")
+cld_df <- as.data.frame(cld_df) %>%
+  select(habitat, .group) %>%
+  mutate(.group = gsub(" ", "", .group))  # remove spaces
+
+emm_df <- as.data.frame(emm)
+emm_plot_df <- left_join(emm_df, cld_df, by = "habitat")
+
+emm_plot_df <- emm_plot_df %>%
+  mutate(y_letter = asymp.UCL + 0.02)
+
+predicted_suitability_plot <- ggplot(emm_plot_df, aes(x = habitat, y = prob, color = habitat)) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = asymp.LCL, ymax = asymp.UCL), width = 0.2) +
+  geom_text(aes(y = y_letter, label = .group),
+            hjust = 0.5,
+            vjust = 0,
+            size = 4,
+            show.legend = FALSE) +
+  coord_flip() +
+  scale_color_manual(values = habitat_colors) +
+  theme_minimal(base_size = 11) +
+  scale_y_continuous(labels = scales::label_percent()) +
+  labs(y = expression("Predicted percentage of hours suitable for" ~ italic("Ixodes ricinus") ~ "questing")) +
+  theme(axis.title.y = element_blank(),
+        axis.text = element_text(color = "black", size = 10.5),
+        legend.position = "none")
+
+predicted_suitability_plot
+```
+
+```{r habitat-comparisons, echo=FALSE}
+habitat_comparisons <- as.data.frame(pairs(emm, adjust = "tukey"))
+
+pairwise_df <- habitat_comparisons %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+
+habitat_comparisons %>%
+  transmute(
+    "Habitat comparison" = contrast,
+    "Odds ratio" = odds.ratio,
+    "Standard error" = SE,
+    "z statistic" = z.ratio,
+    "Adjusted p-value" = format.pval(p.value, digits = 3, eps = 0.001)
+  ) %>%
+  knitr::kable(
+    format = "html",
+    caption = "Pairwise comparisons of questing suitability by habitat (Tukey-adjusted p-values).",
+    digits = 3,
+    align = c("l", "r", "r", "r", "r"),
+    table.attr = 'class="table table-striped table-hover"'
+  )
+```
+
+## Diurnal patterns
+
+The hourly chart pools station-hours across habitats. A reading can cross
+both thresholds, so the stacked chart gives those hours their own category.
+The dashed lines mark the supplied monthly sunrise and sunset times.
+
+```{r hourly-suitability, fig.width=11, fig.height=5}
+perhour <- stations %>%
+  mutate(condition = case_when(
+    too_cold == 1 & too_dry == 1 ~ "Too cold and too dry",
+    too_cold == 1 ~ "Too cold",
+    too_dry == 1 ~ "Too dry",
+    TRUE ~ "Suitable"
+  )) %>%
+  count(month, hour, condition) %>%
+  group_by(month, hour) %>%
+  mutate(percentage = 100 * n / sum(n)) %>%
+  ungroup()
+
+daylight <- tibble(
+  month = factor(month_levels, levels = month_levels),
+  sunrise = c(6.5, 5.75, 5.33, 5.58),
+  sunset = c(20.5, 21.5, 22.08, 22.0)) %>%
+  pivot_longer(c(sunrise, sunset), values_to = "hour")
+
+hourly_suitability_plot <- ggplot(perhour, aes(hour, percentage, fill = condition)) +
+  geom_col() +
+  facet_wrap(~month, nrow = 1, drop = FALSE) +
+  scale_fill_manual(
+    values = c("Too cold" = "#5DA5DA", "Suitable" = "#60BD68",
+               "Too dry" = "#F4A300", "Too cold and too dry" = "#9467BD"),
+    breaks = c("Too cold", "Suitable", "Too dry", "Too cold and too dry")) +
+  geom_vline(data = daylight, aes(xintercept = hour), 
+             linetype = "dashed", 
+             linewidth = 0.8) +
+  labs(x = "Hour of day", y = "Percentage of station-hours", fill = "Condition") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+
+hourly_suitability_plot
+```
+
+## Export figures and comparisons
+
+Set `export_files` to `true` under **Knit with Parameters** to write the three
+PDFs under `graphs/` and the pairwise comparisons CSV under `data/processed/`.
+This replaces existing files at those paths.
+
+```{r export}
+if (isTRUE(params$export_files)) {
+  save_figure <- function(filename, figure, width) {
+    ggsave(here::here("graphs", filename), figure, width = width, height = 10, units = "cm")
+  }
+
+  save_figure("suitability_per_month_habitat.pdf", monthly_suitability_plot, 22)
+  save_figure("pred_suitability_habitats.pdf", predicted_suitability_plot, 17)
+  save_figure("suitability_perhour_permonth.pdf", hourly_suitability_plot, 17)
+  write.csv(pairwise_df, here::here("data", "processed", "pairwise_comparisons_habitat.csv"),
+            row.names = FALSE)
+}
+```

@@ -1,0 +1,358 @@
+---
+title: "Ticks-Dunes-NL: Data preparation"
+
+author: "Clara Florentine Köhler"
+
+output: html_document
+params:
+  export_pie_pdf: false
+---
+
+This script contributes towards the manuscript entitled: 
+Extensive grazing for temperate coastal dune restoration: implications for 
+tick-borne disease hazard 
+
+Authors: Clara F. Köhler, Anna M. Rombouts, Marieta A.H. Braks, 
+Elisabeth S. Bakker, Manoj Fonville, Hein Sprong, Helen J. Esser
+
+This workflow prepares three analysis tables. `veg` contains round A survey
+points, `pcr` contains individual valid PCR records, and `n_per_plot` summarises
+nymph collections and PCR results across both rounds for each plot.
+
+```{r setup, message=FALSE}
+library(dplyr)
+library(forcats)
+library(ggplot2)
+library(ggsci)
+library(ggrepel)
+library(readr)
+library(stringr)
+library(tidyr)
+
+here::i_am("scripts/dataprep.Rmd")
+```
+
+## Tick collections and PCR results
+
+Keep valid PCR records from the study plots and combine adult females and
+males into life stage `A`. A trailing `b` in the plot identifier indicates round B.
+
+A doubtful qPCR curve gives an inconclusive result. Code it as `NA` for that
+pathogen only. Retain the tick's conclusive results for the other pathogens.
+Only `yes` and `no` contribute to each pathogen's NIP denominator and model.
+The table below counts doubtful results among eligible nymphs before recoding.
+
+```{r import-ticks}
+collections <- read_csv(here::here("data", "plot_data.csv"), show_col_types = FALSE)
+pcr <- read.csv(here::here("data", "PCR_results.csv"))
+
+pcr_indicators <- c("bor.trans", "ap.trans", "rh.trans")
+
+pcr <- pcr %>%
+  filter(valid == "yes") %>%
+  mutate(
+    Lifestage = if_else(Lifestage %in% c("AF", "AM"), "A", Lifestage),
+    round = if_else(endsWith(as.character(plotnr), "b"), "B", "A", missing = "A"),
+    plotnr = as.numeric(sub("b$", "", plotnr))
+  ) %>%
+  semi_join(collections, by = "plotnr", na_matches = "never")
+
+pcr %>%
+  filter(Lifestage == "N") %>%
+  summarise(across(all_of(pcr_indicators), ~ sum(.x == "doubtful", na.rm = TRUE),
+                   .names = "doubtful_{.col}"))
+
+# Exclude inconclusive results separately for each pathogen.
+pcr <- pcr %>%
+  mutate(across(all_of(pcr_indicators), ~ case_when(
+    .x == "yes" ~ 1,
+    .x == "no" ~ 0,
+    .x == "doubtful" ~ NA_real_,
+    TRUE ~ NA_real_
+  )))
+```
+
+For DON, count only nymphs collected according to the sampling protocol.
+Additional nymphs found on the reverse side of the cloth came from the same
+transect and were also tested. They contribute to NIP, so the number tested
+can exceed the standardised collection count.
+
+Pool both rounds separately for collections and valid nymph PCR results.
+`n_tested` counts all valid nymph records, including those with doubtful results.
+`n_bor`, `n_ap` and `n_rh` count conclusive results for each pathogen.
+Keep plots with no valid nymph PCR records and leave their PCR counts missing.
+
+```{r summarise-ticks}
+nymph_tests <- pcr %>%
+  filter(Lifestage == "N") %>%
+  group_by(plotnr) %>%
+  summarise(
+    n_tested = n(),
+    n_bor = sum(!is.na(bor.trans)),
+    n_ap = sum(!is.na(ap.trans)),
+    n_rh = sum(!is.na(rh.trans)),
+    rh = sum(rh.trans, na.rm = TRUE),
+    bor = sum(bor.trans, na.rm = TRUE),
+    ap = sum(ap.trans, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+n_per_plot <- collections %>%
+  filter(Lifestage == "N") %>%
+  group_by(plotnr) %>%
+  summarise(
+    across(c(area, group, habitat, latitude, longitude), first),
+    n.collected = sum(n.collected),
+    .groups = "drop"
+  ) %>%
+  left_join(nymph_tests, by = "plotnr")
+```
+
+## Grazer density and grazing pressure
+
+Sum dung counts across round A transects. Estimate density in animals per
+square kilometre by dividing each count by the surveyed area, daily defecation
+rate and dung persistence in days. The surveyed area is four circles of 5 m
+radius. Bison contribute to cattle density and grazing pressure. The
+`cattle_pres` indicator uses cattle dung counts.
+
+```{r grazer-density}
+dung <- read.csv(here::here("data", "dung_counts.csv"))
+grazers <- c("roedeer", "fallowdeer", "cattle", "horse", "sheep", "rabbit", "hare")
+dung_area_km2 <- 4 * pi * 5^2 / 1e6
+
+grazer_metrics <- dung %>%
+  filter(round == "A") %>%
+  group_by(plotnr) %>%
+  summarise(across(all_of(c(grazers, "bison")), sum), .groups = "drop") %>%
+  mutate(
+    across(all_of(grazers), ~ if_else(.x > 0, "yes", "no"), .names = "{.col}_pres"),
+    rabbit.dens = rabbit / (dung_area_km2 * 18 * 180),
+    roedeer.dens = roedeer / (dung_area_km2 * 20 * 180),
+    fallowdeer.dens = fallowdeer / (dung_area_km2 * 20 * 180),
+    cattle.dens = (cattle + bison) / (dung_area_km2 * 15 * 400),
+    horse.dens = horse / (dung_area_km2 * 15 * 400),
+    sheep.dens = sheep / (dung_area_km2 * 24 * 180),
+    hare.dens = hare / (dung_area_km2 * 58 * 180),
+    grazerdensity = rowSums(pick(all_of(paste0(grazers, ".dens"))))
+  )
+```
+
+Convert species densities to grazing livestock units (GVE) and sum the
+contributions across all grazers.
+
+```{r grazing-pressure}
+gve_weights <- c(
+  roedeer = 0.05, fallowdeer = 0.05, cattle = 1, horse = 1,
+  sheep = 0.05, rabbit = 0.0067, hare = 0.0067
+)
+gve_columns <- paste0(grazers, ".gve")
+
+grazer_metrics <- grazer_metrics %>%
+  mutate(
+    across(
+      all_of(paste0(grazers, ".dens")),
+      ~ .x * gve_weights[[sub("[.]dens$", "", cur_column())]],
+      .names = "{.col}.gve"
+    )
+  ) %>%
+  rename_with(~ sub("[.]dens[.]gve$", ".gve", .x), ends_with(".dens.gve")) %>%
+  mutate(grazing.pressure = rowSums(pick(all_of(gve_columns))))
+```
+
+
+## Assemble the tick and grazer tables
+
+Join the plot-level grazer indicators, densities and grazing pressures to the
+three analysis tables.
+
+```{r assemble-tables}
+grazer_by_plot <- grazer_metrics %>%
+  select(-all_of(c(grazers, "bison", gve_columns)))
+
+n_per_plot <- left_join(n_per_plot, grazer_by_plot, by = "plotnr")
+pcr <- pcr %>%
+  left_join(grazer_by_plot, by = "plotnr", relationship = "many-to-one") %>%
+  left_join(select(n_per_plot, plotnr, group, habitat), by = "plotnr",
+            relationship = "many-to-one")
+```
+
+## Vegetation data preparation
+
+Prepare `veg` for the grazing analysis, assign microclimate habitat classes,
+and summarise those classes by plot and across the survey.
+
+```{r vegetation-setup}
+plant_columns <- c("Type1", "Type2", "Type3")
+tree_columns <- c("Tree1", "Tree2", "Tree3")
+
+# Subtract the 3 cm drop disk and floor adjusted height at zero.
+adjust_height <- function(height) {
+  pmax(as.numeric(height) - 3, 0)
+}
+```
+
+### Clean the vegetation survey
+
+Combine moss species under the code `MOSS` and look up the functional type of
+each recorded plant. Survey records without a height measurement are omitted.
+Plot IDs are imported as text for the downstream joins.
+
+```{r survey-data}
+moss_codes <- c(
+  "GDKM", "GSKM", "GTM", "GKSM", "GKM", "HKM", "FLM", "LVM",
+  "GSM", "BMOS", "RuigHM", "HM", "GLM", "SPHM", "DST"
+)
+
+veg <- read.csv(
+  here::here("data", "sampling_point_data.csv"),
+  colClasses = c(plotnr = "character", Point = "character")
+) %>%
+  filter(!is.na(Height)) %>%
+  mutate(
+    across(all_of(c(plant_columns, tree_columns)), ~ replace(.x, .x %in% moss_codes, "MOSS")),
+    Height = adjust_height(Height),
+    Canopy = if_else(Canopy == "yes", 1, 0)
+  )
+
+plant_definitions <- read.csv(here::here("data", "vegtypes_definitions.csv")) %>%
+  mutate(
+    functional.type = case_when(
+      functional.type %in% c("lichen", "moss") ~ "moss&lichen",
+      functional.type %in% c("deciduous tree", "coniferous tree") ~ "rejuvenation",
+      functional.type %in% c("vine", "fern") ~ "forb",
+      TRUE ~ functional.type
+    )
+  )
+
+veg <- veg %>%
+  mutate(
+    across(
+      all_of(plant_columns),
+      ~ plant_definitions$functional.type[match(.x, plant_definitions$species.acronym)],
+      .names = "{.col}.f"
+    )
+  )
+```
+
+### Vegetation at datalogger locations
+
+Compare adjusted vegetation height across recorded datalogger habitats.
+
+```{r logger-heights, fig.width=10, fig.height=5}
+log.veg <- read.csv(here::here("data", "loggers_veg.csv")) %>%
+  filter(!is.na(Height)) %>%
+  mutate(
+    across(all_of(c(plant_columns, tree_columns, "Canopy")), factor),
+    Height = adjust_height(Height)
+  )
+
+ggplot(log.veg, aes(fct_reorder(Habitat, Height), Height)) +
+  geom_boxplot() +
+  labs(x = NULL, y = "Adjusted vegetation height (cm)") +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1, colour = "black"))
+
+```
+
+### Assign microclimate habitats
+
+The rules are applied in order and the first match determines each record's
+class.
+
+```{r classify-habitat}
+veg <- veg %>%
+  mutate(
+    plants = str_squish(paste(Type1.f, Type2.f, Type3.f)),
+    trees = str_squish(paste(Tree1, Tree2, Tree3)),
+    clim.type = case_when(
+      Canopy == 0 & Height <= 10 &
+        (str_detect(plants, "moss&lichen|sand|grass") | str_detect(Type1, "DBR")) ~
+        "Moss-Lichen Vegetation",
+
+      Canopy == 0 & Height > 10 & Height <= 60 &
+        str_detect(plants, "\\bgrass\\b") &
+        !str_detect(plants, "shrub|rejuvenation|dead wood|heath") ~ "Grassland",
+
+      Canopy == 0 & Height >= 10 & Height < 60 &
+        str_detect(plants, "dead wood|shrub|rejuvenation") &
+        !str_detect(plants, "heath") ~ "Open Scrub",
+
+      Canopy == 0 & Height >= 60 &
+        str_detect(plants, "dead wood|shrub|rejuvenation") &
+        !str_detect(plants, "heath") ~ "Tall Scrub",
+
+      str_detect(trees, "DD|MEI|RK|WEGE|WKAR|SPORK|DW") &
+        str_detect(plants, "shrub|rejuvenation|dead wood|forb") &
+        !str_detect(plants, "heath") &
+        !str_detect(trees, "ZE|POPU|WE|DEN|ESD|NESD|ELS|ZDEN|WA") ~ "Tall Scrub",
+
+      Canopy == 0 & str_detect(plants, "heath") ~ "Heathland",
+
+      Canopy == 1 & Height <= 10 & trees != "DD|MEI|RK|WEGE|WKAR|SPORK" ~
+        "Woodland open Understory",
+
+      Canopy == 1 & Height > 10 & trees != "DD|MEI|RK|WEGE|WKAR|SPORK" ~
+        "Woodland dense Understory",
+
+      TRUE ~ "Other"
+    )
+  )
+
+habitat_colors <- c(
+  "Other" = "gray50",
+  "Moss-Lichen Vegetation" = "#88c999",
+  "Grassland" = "#c5cf5a",
+  "Heathland" = "#A583B8",
+  "Open Scrub" = "#b58c4e",
+  "Tall Scrub" = "#a06a2f",
+  "Woodland open Understory" = "#2c6e49",
+  "Woodland dense Understory" = "#1b4d3e"
+)
+
+veg <- veg %>%
+  mutate(
+    across(c(Larvae, Nymphs, Adults), as.numeric),
+    across(all_of(c(tree_columns, "Canopy")), factor),
+    clim.type = ordered(clim.type, levels = names(habitat_colors))
+  ) %>%
+  left_join(mutate(grazer_by_plot, plotnr = as.character(plotnr)),
+            by = "plotnr", relationship = "many-to-one")
+
+table(veg$clim.type)
+```
+
+### Plot habitat composition
+
+The pie chart shows the number of survey records in each habitat class across 
+all plots.
+
+```{r habitats-overall, fig.width=8, fig.height=5}
+veg_pie <- veg %>%
+  count(clim.type) %>%
+  mutate(pos = rev(cumsum(rev(n))) - n / 2)
+
+habitat_pie <- ggplot(veg_pie, aes(x = "", y = n, fill = clim.type)) +
+  geom_col(width = 1.2, colour = "black", linewidth = 0.3) +
+  coord_polar(theta = "y") +
+  scale_fill_manual(values = habitat_colors) +
+  geom_text_repel(aes(y = pos, label = n), size = 3.5, nudge_x = 1, seed = 1,
+                  show.legend = FALSE) +
+  labs(fill = NULL) +
+  theme_void() +
+  theme(legend.position = "right", legend.text = element_text(size = 11))
+
+habitat_pie
+```
+
+Set `export_pie_pdf` to `true` under **Knit with Parameters** to save the pie chart
+to `graphs/Pie_clim.types.pdf`, replacing any existing file at that path.
+
+```{r export-pie}
+if (isTRUE(params$export_pie_pdf)) {
+  ggsave(
+    filename = here::here("graphs", "Pie_clim.types.pdf"),
+    plot = habitat_pie,
+    width = 15, height = 10, units = "cm"
+  )
+}
+```

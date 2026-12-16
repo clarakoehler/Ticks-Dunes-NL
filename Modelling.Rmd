@@ -1,0 +1,764 @@
+---
+title: "Ticks-Dunes-NL: Tick density, infection prevalence and infected nymph density"
+output:
+  html_document:
+    toc: true
+params:
+  export_files: false
+---
+
+This script contributes towards the manuscript entitled: 
+Extensive grazing for temperate coastal dune restoration: implications for 
+tick-borne disease hazard 
+
+Authors: Clara F. Köhler, Anna M. Rombouts, Marieta A.H. Braks, 
+Elisabeth S. Bakker, Manoj Fonville, Hein Sprong, Helen J. Esser
+
+The analysis proceeds from density of nymphs (DON), to nymphal infection
+prevalence (NIP), to density of infected nymphs (DIN). It uses the project CSV
+files through the shared preparation workflow in `dataprep.Rmd`.
+
+
+```{r setup, message=FALSE}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(glmmTMB)
+library(lme4)
+library(DHARMa)
+library(performance)
+library(emmeans)
+library(ggeffects)
+
+here::i_am("scripts/Modelling.Rmd")
+knitr::opts_chunk$set(fig.width = 9, fig.height = 5)
+set.seed(123)
+
+# custom scaling function following Gelman et al. (2008).
+scale2 <- function(x) {
+  (x - mean(x, na.rm = TRUE)) / (2 * sd(x, na.rm = TRUE))
+}
+
+# Define herbivore predictors
+grazer_predictors <- c(
+  "roedeer_pres", "cattle_pres", "horse_pres", "sheep_pres",
+  "fallowdeer_pres", "rabbit_pres", "hare_pres"
+)
+
+# Function to compare reduced models on the observations used by the full model.
+variance_contributions <- function(model, data, grazing_term) {
+  model_columns <- all.vars(formula(model))
+  complete_data <- data[complete.cases(data[model_columns]), ]
+  full_model <- update(model, data = complete_data)
+  full_r2 <- unname(r2_nakagawa(full_model)$R2_marginal)
+
+  reduced_r2 <- function(terms) {
+    reduction <- as.formula(paste(". ~ . -", paste(terms, collapse = " - ")))
+    unname(r2_nakagawa(update(full_model, reduction))$R2_marginal)
+  }
+
+  predictors <- attr(terms(full_model), "term.labels")
+  by_predictor <- tibble(
+    predictor = predictors,
+    delta_R2 = full_r2 - vapply(predictors, reduced_r2, numeric(1)),
+    percentage_points = 100 * delta_R2
+  ) %>%
+    arrange(desc(delta_R2))
+
+  components <- list(
+    "Herbivore community" = grazer_predictors,
+    "Grazing pressure" = grazing_term,
+    "Microhabitat type" = "clim.type"
+  )
+  by_component <- tibble(
+    component = names(components),
+    R2_full = full_r2,
+    R2_reduced = vapply(components, reduced_r2, numeric(1)),
+    delta_R2 = R2_full - R2_reduced,
+    percentage_points = 100 * delta_R2
+  )
+
+  list(by_predictor = by_predictor, by_component = by_component)
+}
+
+#function to knit nice tables in the .html export
+report_table <- function(data, caption, digits = 3) {
+  knitr::kable(
+    data, format = "html", caption = caption, digits = digits,
+    table.attr = 'class="table table-striped"'
+  )
+}
+```
+
+```{r load-prepared-data, message=FALSE}
+load_prepared_data <- function(prep_report) {
+  prep_code <- tempfile(fileext = ".R")
+  prep_plots <- tempfile(fileext = ".pdf")
+  on.exit(unlink(c(prep_code, prep_plots)), add = TRUE)
+  knitr::purl(prep_report, output = prep_code, quiet = TRUE)
+
+  prep <- new.env(parent = globalenv())
+  prep$params <- list(export_pie_pdf = FALSE)
+  grDevices::pdf(prep_plots)
+  plot_device <- grDevices::dev.cur()
+  on.exit(grDevices::dev.off(plot_device), add = TRUE, after = FALSE)
+  invisible(utils::capture.output(sys.source(prep_code, envir = prep)))
+  mget(c("pcr", "n_per_plot", "veg"), envir = prep, inherits = FALSE)
+}
+
+environment(load_prepared_data) <- baseenv()
+prepared <- xfun::Rscript_call(
+  load_prepared_data, args = list(here::here("scripts", "dataprep.Rmd"))
+)
+pcr <- prepared$pcr
+n_per_plot <- prepared$n_per_plot
+veg <- prepared$veg
+```
+
+# DON — Density of nymphs
+
+## Assemble the point-level data
+
+Use vegetation survey points with their plot-level grazing predictors, excluding
+the habitat class `Other`.
+
+```{r don-data}
+veg_data <- veg %>%
+  filter(clim.type != "Other") %>%
+  mutate(
+    site = case_when(
+      plotnr %in% c("1", "3") ~ "NHDZ",
+      plotnr %in% c("4", "5") ~ "MEIJ_Cows",
+      plotnr %in% c("7", "9") ~ "NHDN_Sheep",
+      plotnr %in% c("10", "11") ~ "NHDN_all",
+      plotnr %in% c("12", "15") ~ "MEIJ_all",
+      plotnr %in% c("13", "14") ~ "NPZK",
+      plotnr %in% c("16", "17") ~ "SP",
+      plotnr %in% c("18", "19") ~ "AM_all",
+      plotnr %in% c("20", "21") ~ "AM_none",
+      plotnr %in% c("22", "23") ~ "AWD",
+      plotnr %in% c("24", "25") ~ "Bisons",
+      TRUE ~ "Texel"
+    ),
+    sheep_pres = if_else(sheep_pres == "yes", "Sheep present", "Sheep not present"),
+    roedeer_pres = if_else(roedeer_pres == "yes", "Roedeer present", "Roedeer not present"),
+    rabbit_pres = if_else(rabbit_pres == "yes", "Rabbits present", "Rabbits not present"),
+    across(c(clim.type, plotnr, roedeer_pres, sheep_pres, rabbit_pres,
+             horse_pres, cattle_pres, hare_pres), ~ factor(.x, ordered = FALSE)),
+    grazing.pressure.scaled = scale2(grazing.pressure)
+  ) %>%
+  select(plotnr, site, Canopy, clim.type, Nymphs, all_of(grazer_predictors),
+         grazerdensity, grazing.pressure, Height, grazing.pressure.scaled)
+
+don_by_habitat <- veg_data %>%
+  group_by(clim.type) %>%
+  summarise(Mean = mean(Nymphs), SD = sd(Nymphs), .groups = "drop")
+report_table(don_by_habitat, "Point-level nymph counts by microhabitat")
+
+don_by_plot <- veg_data %>%
+  group_by(plotnr) %>%
+  summarise(nymphs = sum(Nymphs), .groups = "drop")
+
+don_by_plot %>%
+  summarise(Total = sum(nymphs), Mean = mean(nymphs), SD = sd(nymphs)) %>%
+  report_table("Overall summary")
+```
+
+## Fit and diagnose the negative binomial models
+
+Fit the full model with habitat, grazer presence and grazing pressure.
+
+```{r don-models}
+
+#adding all grazer variables
+summary(glmm.don <- glmmTMB(Nymphs ~ (1|site/plotnr) + clim.type + roedeer_pres +
+                        cattle_pres + horse_pres + sheep_pres + fallowdeer_pres +
+                        rabbit_pres + hare_pres + grazing.pressure.scaled,
+                      data = veg_data,
+                      ziformula = ~0,
+                      family = nbinom2))
+
+#adding a polynomial term
+summary(glmm.don.poly <- glmmTMB(Nymphs ~ (1 | site/plotnr) + clim.type + sheep_pres + 
+                             fallowdeer_pres + rabbit_pres + hare_pres + 
+                             poly(grazing.pressure.scaled, 2, raw = FALSE),
+                           data = veg_data,
+                           ziformula = ~0,
+                           family = nbinom2))
+
+anova(glmm.don, glmm.don.poly)
+
+AIC(glmm.don, glmm.don.poly)
+```
+
+```{r don-diagnostics}
+report_table(summary(glmm.don)$coefficients$cond, "DON model coefficients")
+check_collinearity(glmm.don)
+don_residuals <- simulateResiduals(glmm.don, plot = TRUE)
+testDispersion(don_residuals, plot = FALSE)
+testOutliers(don_residuals, type = "bootstrap")
+```
+
+## Variance explained and effect sizes
+
+```{r don-variance}
+r2_nakagawa(glmm.don)
+don_variance <- variance_contributions(glmm.don, veg_data, "grazing.pressure.scaled")
+report_table(don_variance$by_predictor, "DON variance explained by predictor")
+report_table(don_variance$by_component, "DON variance explained by predictor group")
+```
+
+```{r don-effects}
+emmeans(glmm.don, "clim.type", type="response")
+
+# Roe deer
+emm <- emmeans(glmm.don, ~ roedeer_pres, type = "response")     # back-transformed means
+contrast(emm, method = "revpairwise", type = "response")  # ratio and CI
+emm
+
+# Rabbit
+emm <- emmeans(glmm.don, ~ rabbit_pres, type = "response")
+contrast(emm, method = "revpairwise", type = "response")
+emm
+
+# Comparisons between microhabitats
+don_habitat_means <- emmeans(glmm.don, "clim.type", type = "response")
+don_comparisons <- as.data.frame(pairs(don_habitat_means, adjust = "tukey"))
+don_pairwise_df <- don_comparisons %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+report_table(don_comparisons, "Pairwise DON comparisons by habitat")
+```
+
+```{r don-predictions, fig.height=7}
+# Predictions by roe deer and rabbit presence, with and without habitat.
+effects_both <- ggpredict(glmm.don, terms = c("roedeer_pres", "rabbit_pres"))
+effects_both
+
+preds <- ggpredict(glmm.don, terms = c("clim.type", "roedeer_pres", "rabbit_pres"))
+
+# Compute sample sizes per combination
+sample_sizes <- veg_data %>%
+  group_by(clim.type, roedeer_pres, rabbit_pres) %>%
+  summarise(n = n(), .groups = "drop")
+
+# Merge with predicted values
+preds <- preds %>%
+  left_join(sample_sizes, by = c("x" = "clim.type",
+                                 "group" = "roedeer_pres",
+                                 "facet" = "rabbit_pres")) %>%
+  filter(!is.na(n))  # drop predicted combos with no real data
+
+preds$x <- ordered(preds$x,levels=c(
+  "Moss-Lichen Vegetation", "Grassland", "Heathland", "Open Scrub",
+  "Tall Scrub", "Woodland open Understory", "Woodland dense Understory"))
+
+# ggpredict stores the 2nd term in `group` and the 3rd in `facet`
+preds <- preds %>% rename(roedeer_pres = group, rabbit_pres = facet)
+
+# plot: no color lines, just points with CIs, 2×2 facets
+don_prediction_plot <- ggplot(preds, aes(x = x, y = predicted)) +
+  geom_point() +
+  geom_errorbar(aes(ymin = conf.low, ymax = conf.high), width = 0) +
+  geom_text(aes(y = 13, label = n), size = 3, alpha = 0.8) +  # add n above points
+  facet_grid(rabbit_pres ~ roedeer_pres) +
+  coord_cartesian(ylim = c(0, 13))+
+  theme_bw(base_size = 12) +
+  theme(axis.text.x = element_text(size = 11,
+                                   angle = 65, hjust = 1)) +
+  labs(x = "Microhabitat Type",
+       y = expression("Predicted density of" ~ italic("Ixodes ricinus") ~
+                        "nymphs (DON," ~ italic("n") ~"/10" ~ m^2 * ")"))
+
+don_prediction_plot
+```
+
+# NIP — Nymphal infection prevalence
+
+## Summarise PCR results
+
+Calculate prevalence from pooled positive and conclusive nymph counts for each pathogen in
+`n_per_plot`. The models use individual nymph records from `pcr`.
+
+```{r nip-data}
+summarise_prevalence <- function(data) {
+  data %>%
+    summarise(
+      across(c(n_tested, n_bor, n_ap, n_rh, bor, ap, rh), ~ sum(.x, na.rm = TRUE)),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      prev_bor = bor / na_if(n_bor, 0),
+      prev_ap = ap / na_if(n_ap, 0),
+      prev_rh = rh / na_if(n_rh, 0)
+    ) %>%
+    select(-bor, -ap, -rh)
+}
+
+report_table(summarise_prevalence(n_per_plot), "Overall NIP")
+
+prev_table <- n_per_plot %>%
+  group_by(plotnr, habitat, area) %>%
+  summarise_prevalence()
+
+report_table(prev_table, "NIP by plot")
+
+report_table(summarise_prevalence(group_by(n_per_plot, habitat)), "NIP by habitat")
+
+report_table(summarise_prevalence(group_by(n_per_plot, area)), "NIP by area")
+
+data_pcr <- pcr %>%
+  mutate(grazing.pressure.scaled = scale2(grazing.pressure)) %>%
+  filter(Lifestage == "N")
+```
+
+## Plot nymphal infection prevalence by pathogen
+
+Include a plot in each pathogen's boxplot if at least 20 nymphs had conclusive
+results for that pathogen. DIN uses the full plot-level prevalence table.
+
+```{r nip-by-pathogen}
+nip_per_plot <- prev_table %>%
+  select(plotnr, n_bor, n_ap, n_rh, starts_with("prev_")) %>%
+  pivot_longer(-plotnr, names_to = c(".value", "pathogen"), names_sep = "_") %>%
+  filter(n >= 20)
+
+# Plot
+nip_overall_plot <- nip_per_plot %>% ggplot(aes(pathogen, prev, fill = pathogen))+
+  theme_minimal(base_size = 12) +
+  stat_boxplot(geom ='errorbar', width = 0.5) +
+  geom_boxplot()+
+  geom_jitter(width = 0.3, alpha = 0.6)+
+  scale_x_discrete(
+    label = c(expression(italic("A. phagocytophilum")),
+              expression(italic("B. burgdorferi")),
+              expression(italic("R. helvetica")))) +
+  scale_fill_manual(
+    values = c("#26547c", "#ef476f", "#ffd166"))+
+    theme(legend.position = "none",
+          axis.text = element_text(color = "black"),
+          axis.title.x = element_blank())+
+    labs(x = "Microorganism", y = "Nymphal Infection Prevalence (NIP)")
+
+nip_overall_plot
+```
+
+## Fit and interpret the binomial models
+
+Each model relates the PCR result to grazer presence, with a random
+intercept for plot. Each fit includes only conclusive results for its pathogen.
+The Borrelia analysis also compares a model that
+adds a quadratic grazing-pressure term.
+
+```{r nip-model-helpers}
+nip_diagnostics <- function(model) {
+  plot(model)
+  print(performance::check_collinearity(model))
+  residuals <- simulateResiduals(model, plot = TRUE)
+  testDispersion(residuals, plot = FALSE)
+}
+
+nip_risk_ratios <- function(model, predictor) {
+  means <- emmeans(model, reformulate(predictor), type = "response")
+  log_risk <- regrid(means, transform = "log")
+  summary(contrast(log_risk, "revpairwise", type = "response"), infer = TRUE)
+}
+```
+
+### Borrelia burgdorferi
+
+```{r nip-borrelia}
+
+# plot grazing pressure and NIP Borrelia
+bor_plot <- data_pcr %>%
+  group_by(plotnr, habitat, grazing.pressure) %>%
+  summarise(
+    n_tested = sum(!is.na(bor.trans)),
+    NIP = mean(bor.trans, na.rm = TRUE),
+    .groups = "drop")
+
+ggplot(bor_plot, aes(grazing.pressure, NIP, color = habitat)) +
+  geom_point(aes(size = n_tested)) +
+  geom_text(aes(label = plotnr), vjust = -1, check_overlap = TRUE) +
+  theme_bw()
+
+summary(PrevBor <- glmer(bor.trans ~ roedeer_pres + cattle_pres + horse_pres + 
+                           sheep_pres + fallowdeer_pres + rabbit_pres + 
+                           hare_pres + (1 | plotnr), 
+                         data = filter(data_pcr, !is.na(bor.trans)), family = binomial,
+                         control=glmerControl(optimizer="bobyqa")))
+
+#With polynomial term
+summary(PrevBorPoly <- glmer(bor.trans ~ roedeer_pres + cattle_pres + 
+                               horse_pres + sheep_pres + fallowdeer_pres +
+                               rabbit_pres + hare_pres + 
+                               poly(grazing.pressure.scaled, 2, raw = FALSE) +
+                               (1 | plotnr), data = filter(data_pcr, !is.na(bor.trans)), family = binomial,
+                             control=glmerControl(optimizer="bobyqa")))
+
+report_table(summary(PrevBor)$coefficients, "Borrelia NIP model coefficients")
+report_table(summary(PrevBorPoly)$coefficients, "Quadratic Borrelia NIP model coefficients")
+
+AIC(PrevBor, PrevBorPoly)
+
+anova(PrevBor, PrevBorPoly, test = "Chisq")
+
+```
+
+```{r nip-borrelia-diagostics}
+plot(ggpredict(PrevBorPoly, terms = "grazing.pressure.scaled [all]"))
+
+nip_diagnostics(PrevBorPoly)
+nip_diagnostics(PrevBor)
+
+r2_nakagawa(PrevBor)
+r2_nakagawa(PrevBorPoly)
+
+#horse new method
+horse_means <- emmeans(PrevBor, ~ horse_pres, type = "response")
+confint(contrast(horse_means, "revpairwise", type = "response"))
+nip_risk_ratios(PrevBor, "horse_pres")
+
+# Horse old method
+emm_horse <- emmeans(PrevBor, ~ horse_pres, type = "response") #back-transformed means
+ctr <- contrast(emm_horse, method = "revpairwise", type = "response")
+confint(ctr, level = 0.95)
+
+(0.36-1) * 100
+
+## Risk ratio (relative change in probability):
+rg  <- regrid(emm_horse, transform = "log")        # log(prob) scale
+rr  <- contrast(rg, "revpairwise", type = "response")
+summary(rr); confint(rr)
+
+pairs(rg, reverse = FALSE, infer = TRUE)
+
+```
+
+
+
+### Anaplasma phagocytophilum
+
+```{r nip-anaplasma}
+
+summary(PrevAp <- glmer(ap.trans ~ roedeer_pres + cattle_pres +
+                          horse_pres + sheep_pres + fallowdeer_pres +
+                          rabbit_pres + hare_pres + (1|plotnr),
+                         data = filter(data_pcr, !is.na(ap.trans)), family = binomial,
+                         control=glmerControl(optimizer="bobyqa")))
+
+report_table(summary(PrevAp)$coefficients, "Anaplasma NIP model coefficients")
+
+nip_diagnostics(PrevAp)
+nip_risk_ratios(PrevAp, "roedeer_pres")
+nip_risk_ratios(PrevAp, "sheep_pres")
+
+r2(PrevAp)
+```
+
+### Rickettsia helvetica
+
+```{r nip-rickettsia}
+
+summary(PrevRh <- glmer(rh.trans ~ roedeer_pres + cattle_pres +
+                          horse_pres + sheep_pres + fallowdeer_pres +
+                          rabbit_pres + hare_pres + (1|plotnr),
+                        data = filter(data_pcr, !is.na(rh.trans)), family = binomial,
+                        control=glmerControl(optimizer="bobyqa")))
+
+report_table(summary(PrevRh)$coefficients, "Rickettsia helvetica NIP model coefficients")
+
+nip_diagnostics(PrevRh)
+
+nip_risk_ratios(PrevRh, "cattle_pres")
+nip_risk_ratios(PrevRh, "fallowdeer_pres")
+
+emmeans(PrevRh, ~ sheep_pres, type = "response")
+
+nip_risk_ratios(PrevRh, "sheep_pres")
+
+r2_nakagawa(PrevRh)
+
+```
+
+# DIN — Density of infected nymphs
+
+## Calculate infected nymph density by survey point
+
+Multiply each point's nymph count by its plot-level prevalence for each
+pathogen. Points with zero nymphs have zero DIN even when plot-level
+prevalence is missing. For points with nymphs, missing prevalence yields
+missing DIN.
+
+```{r din-data}
+nip <- prev_table %>%
+  select(plotnr, starts_with("prev_")) %>%
+  mutate(plotnr = factor(plotnr))
+
+data_din <- veg_data %>%
+  left_join(nip, by = "plotnr", relationship = "many-to-one")
+
+data_din <- data_din %>% mutate(din.b = Nymphs * prev_bor,
+                                din.ap = Nymphs * prev_ap,
+                                din.rh = Nymphs * prev_rh)
+
+data_din <- data_din %>%
+  mutate(across(c(din.b, din.ap, din.rh), ~ if_else(Nymphs == 0, 0, .x)))
+
+# Summarize data first
+data_din %>%
+  pivot_longer(cols = c(Nymphs, din.b, din.ap, din.rh),
+    names_to = "pathogen",
+    values_to = "value") %>%
+  group_by(pathogen) %>%
+  summarise(
+    n     = sum(!is.na(value)),
+    mean  = mean(value, na.rm = TRUE),
+    sd    = sd(value,   na.rm = TRUE),
+    se    = sd / sqrt(n),
+    .groups = "drop")
+
+```
+
+## Fit the Tweedie models
+
+Compare linear and quadratic grazing-pressure models for Borrelia and
+Rickettsia. Anaplasma appears in the descriptive DIN results, following
+the original scripts.
+
+```{r din-model-setup}
+# make sure it's not ordered
+data_din$clim.type <- factor(data_din$clim.type, ordered = FALSE)
+
+#make moss reference level in all models
+data_din$clim.type <- relevel(data_din$clim.type, ref = "Moss-Lichen Vegetation")
+
+din_diagnostics <- function(model) {
+  residuals <- simulateResiduals(model, plot = TRUE)
+  print(testDispersion(residuals, plot = FALSE))
+  print(testOutliers(residuals, type = "bootstrap"))
+  print(testZeroInflation(residuals, plot = FALSE))
+  testUniformity(residuals, plot = FALSE)
+}
+
+get_effect <- function(mod, var, method = "revpairwise", level = 0.95) {
+
+  emm <- emmeans(mod, reformulate(var), type = "response")
+  ctr <- contrast(emm, method = method, type = "response")
+
+  s  <- as.data.frame(summary(ctr))
+  ci <- as.data.frame(confint(ctr, level = level)) %>%
+    dplyr::select(contrast, asymp.LCL, asymp.UCL)
+
+  dplyr::left_join(s, ci, by = "contrast") %>%
+    dplyr::mutate(predictor = var, .before = 1)
+}
+```
+
+### Borrelia
+
+```{r din-borrelia-models}
+summary(glmm.din.b <- glmmTMB(din.b ~ clim.type + roedeer_pres + cattle_pres +
+                                horse_pres + sheep_pres + fallowdeer_pres +
+                                rabbit_pres + hare_pres + scale2(grazing.pressure) +
+                                (1|plotnr),
+                 family = tweedie(), data = data_din))
+
+# Try nonlinear effect of grazing pressure
+summary(glmm.din.b.poly <- glmmTMB(din.b ~ clim.type + roedeer_pres + cattle_pres +
+                                        horse_pres + sheep_pres + fallowdeer_pres +
+                                        rabbit_pres + hare_pres + poly(grazing.pressure, 2, raw = TRUE) +
+                                        (1|plotnr),
+                                      family = tweedie(), data = data_din))
+
+# Compare models with and without quadratic term
+anova(glmm.din.b, glmm.din.b.poly)
+report_table(summary(glmm.din.b.poly)$coefficients$cond, "Quadratic Borrelia DIN model coefficients")
+din_diagnostics(glmm.din.b.poly)
+r2_nakagawa(glmm.din.b.poly)
+
+din_bor_variance <- variance_contributions(
+  glmm.din.b.poly, data_din, "poly(grazing.pressure, 2, raw = TRUE)"
+)
+report_table(din_bor_variance$by_predictor, "Borrelia DIN variance explained by predictor")
+report_table(din_bor_variance$by_component, "Borrelia DIN variance explained by predictor group")
+```
+
+```{r din-borrelia-effects}
+bor_grazer_effects <- purrr::map_dfr(grazer_predictors, ~ get_effect(glmm.din.b.poly, .x))
+report_table(bor_grazer_effects, "Grazer effects on Borrelia DIN")
+
+bor_habitat_means <- emmeans(glmm.din.b.poly, "clim.type", type = "response")
+bor_din_pairwise_df <- as.data.frame(pairs(bor_habitat_means, adjust = "tukey"))
+report_table(bor_din_pairwise_df, "Pairwise Borrelia DIN comparisons by habitat")
+```
+
+### Borrelia grazing-pressure predictions
+
+The ribbon shows the central 95% of point predictions on the log scale
+across the observed covariate combinations. The response-scale curve is
+the back-transformed mean of the log-scale predictions.
+
+```{r din-borrelia-pressure}
+m <- glmm.din.b.poly
+
+gp_seq <- seq(
+  min(data_din$grazing.pressure, na.rm = TRUE),
+  max(data_din$grazing.pressure, na.rm = TRUE),
+  length.out = 100)
+
+pred_list <- lapply(gp_seq, function(g) {
+  nd <- data_din
+  nd$grazing.pressure <- g
+
+  eta <- predict(
+    m,
+    newdata = nd,
+    type = "link",
+    re.form = NA)
+
+  data.frame(
+    grazing.pressure = g,
+    eta = eta)
+})
+
+pred_all <- bind_rows(pred_list)
+
+marginal <- pred_all %>%
+  group_by(grazing.pressure) %>%
+  summarise(
+    eta_mean = mean(eta),
+    eta_lo   = quantile(eta, 0.025),
+    eta_hi   = quantile(eta, 0.975),
+    .groups = "drop")
+
+din_pressure_link_plot <- ggplot(marginal, aes(grazing.pressure, eta_mean)) +
+  theme_bw(base_size = 12) +
+  geom_ribbon(aes(ymin = eta_lo, ymax = eta_hi), alpha = 0.2) +
+  geom_line(linewidth = 1) +
+  labs(x = expression("Grazing pressure (LSU / km"^2*")"),
+       y = "Marginal effect on DIN (log scale)")
+
+
+#and on response scale
+marginal <- marginal %>%
+  mutate(mu_mean = exp(eta_mean))
+
+din_pressure_response_plot <- ggplot(marginal, aes(grazing.pressure, mu_mean)) +
+  theme_bw(base_size = 12) +
+  geom_line(linewidth = 1) +
+  labs(x = expression("Grazing pressure (LSU / km"^2*")"),
+       y = "Predicted DIN (response scale)")
+
+din_pressure_link_plot
+din_pressure_response_plot
+```
+
+### Rickettsia helvetica
+
+```{r din-rickettsia-models}
+summary(glmm.din.rh <- glmmTMB(din.rh ~ clim.type + roedeer_pres + cattle_pres +
+                                 horse_pres + sheep_pres + fallowdeer_pres +
+                                 rabbit_pres + hare_pres +
+                                 grazing.pressure.scaled +
+                                 (1|plotnr),
+                              family = tweedie(), data = data_din))
+
+#try with poly term
+summary(glmm.din.rh.poly <- glmmTMB(din.rh ~ clim.type + roedeer_pres + cattle_pres +
+                                 horse_pres + sheep_pres + fallowdeer_pres +
+                                 rabbit_pres + hare_pres +
+                                 poly(grazing.pressure, 2, raw = TRUE) + (1|plotnr),
+                               family = tweedie(), data = data_din))
+
+anova(glmm.din.rh, glmm.din.rh.poly)
+report_table(summary(glmm.din.rh)$coefficients$cond, "Linear Rickettsia DIN model coefficients")
+din_diagnostics(glmm.din.rh.poly)
+r2_nakagawa(glmm.din.rh)
+
+din_rh_variance <- variance_contributions(glmm.din.rh, data_din, "grazing.pressure.scaled")
+report_table(din_rh_variance$by_predictor, "Rickettsia DIN variance explained by predictor")
+report_table(din_rh_variance$by_component, "Rickettsia DIN variance explained by predictor group")
+```
+
+```{r din-rickettsia-effects}
+rh_grazer_effects <- purrr::map_dfr(grazer_predictors, ~ get_effect(glmm.din.rh, .x)) %>%
+  mutate(
+    percent_change = (ratio - 1) * 100,
+    percent_change_lower = (asymp.LCL - 1) * 100,
+    percent_change_upper = (asymp.UCL - 1) * 100
+  )
+report_table(rh_grazer_effects, "Grazer effects on Rickettsia DIN")
+```
+
+## Predicted Borrelia DIN by habitat
+
+```{r din-habitat-predictions}
+habitat_colors <- c(
+  "Moss-Lichen Vegetation" = "#88c999",
+  "Grassland" = "#c5cf5a",
+  "Heathland" = "#9c6ecb",
+  "Open Scrub" = "#b58c4e",
+  "Tall Scrub" = "#a06a2f",
+  "Woodland open Understory" = "#2c6e49",
+  "Woodland dense Understory" = "#1b4d3e"
+)
+
+# 1. Get emmeans with compact letter display
+emm <- bor_habitat_means
+cld_df <- multcomp::cld(emm, adjust = "sidak", alpha = 0.05, Letters = letters, type = "response")
+cld_df <- as.data.frame(cld_df) %>%
+  select(clim.type, .group) %>%
+  mutate(.group = gsub(" ", "", .group))  # remove spaces
+
+# 2. Join letters with emm_df
+emm_df <- as.data.frame(emm)
+emm_plot_df <- left_join(emm_df, cld_df, by = "clim.type")
+
+# 3. Define offset above upper confidence limit
+offset <- 0.02  # adjust depending on your y-scale
+emm_plot_df <- emm_plot_df %>%
+  mutate(y_letter = asymp.UCL + offset)
+
+# 4. Plot with letters above error bars
+din_habitat_plot <- ggplot(emm_plot_df, aes(x = clim.type, y = response, color = clim.type)) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = asymp.LCL, ymax = asymp.UCL), width = 0.2) +
+  geom_text(aes(y = y_letter, label = .group),
+            hjust = 0.5,  # centered above error bar
+            vjust = 0,
+            size = 4,
+            show.legend = FALSE) +
+  coord_flip() +
+  scale_color_manual(values = habitat_colors) +
+  theme_minimal(base_size = 12) +
+  labs(y = "Predicted DIN", title = expression(italic("B. burgdorferi"))) +
+  theme(axis.title.y = element_blank(),
+        legend.position = "none")
+
+din_habitat_plot
+```
+
+## Export results
+
+Set `export_files` to `true` under **Knit with Parameters** to save the six
+figures and the DON habitat comparison CSV to their original project paths.
+Existing files at those paths are replaced.
+
+```{r export}
+if (isTRUE(params$export_files)) {
+  save_figure <- function(filename, figure, width, height) {
+    ggsave(here::here("graphs", filename), figure, width = width, height = height,
+           units = "cm", dpi = 600)
+  }
+
+  save_figure("PredictedDON.png", don_prediction_plot, 16, 15)
+  save_figure("Overall_NIP.pdf", nip_overall_plot, 14, 10)
+  save_figure("DIN_raw.jpeg", din_observed_plot, 17, 12)
+  save_figure("DIN_grazingpressure_effect.pdf", din_pressure_link_plot, 12, 10)
+  save_figure("DIN_grazingpressure_response.pdf", din_pressure_response_plot, 12, 10)
+  save_figure("DIN_emms_habitat_bor.pdf", din_habitat_plot, 12, 10)
+  write.csv(don_pairwise_df,
+            here::here("data", "processed", "pairwise_comparisons_DON_habitat.csv"),
+            row.names = FALSE)
+}
+```

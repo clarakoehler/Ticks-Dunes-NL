@@ -42,7 +42,7 @@ Each file contains one R object. To inspect a dataset, use `readRDS("data/plot_d
 | File | Contents |
 | --- | --- |
 | [plot_data.rds](data/plot_data.rds) | Plot characteristics and standardised tick counts by sampling round and life stage |
-| [sampling_point_data.rds](data/sampling_point_data.rds) | Vegetation measurements and tick counts at individual sampling points in round A |
+| [sampling_point_data.rds](data/sampling_point_data.rds) | Vegetation measurements and tick counts at individual sampling points |
 | [PCR_results.rds](data/PCR_results.rds) | Individual tick qPCR results, including validity flags and pathogen-specific outcomes |
 | [dung_counts.rds](data/dung_counts.rds) | Transect dung counts used to estimate grazer density and grazing pressure |
 | [vegtypes_definitions.rds](data/vegtypes_definitions.rds) | Plant codes and functional types used in vegetation classification |

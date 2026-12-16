@@ -15,6 +15,9 @@ tick-borne disease hazard
 Authors: Clara F. Köhler, Anna M. Rombouts, Marieta A.H. Braks, 
 Elisabeth S. Bakker, Manoj Fonville, Hein Sprong, Helen J. Esser
 
+Run `scripts/compress_analysis_inputs.R` after updating the source CSVs to
+refresh the six compressed RDS files in `data/`.
+
 This workflow prepares three analysis tables. `veg` contains round A survey
 points, `pcr` contains individual valid PCR records, and `n_per_plot` summarises
 nymph collections and PCR results across both rounds for each plot.
@@ -25,7 +28,6 @@ library(forcats)
 library(ggplot2)
 library(ggsci)
 library(ggrepel)
-library(readr)
 library(stringr)
 library(tidyr)
 
@@ -43,8 +45,8 @@ Only `yes` and `no` contribute to each pathogen's NIP denominator and model.
 The table below counts doubtful results among eligible nymphs before recoding.
 
 ```{r import-ticks}
-collections <- read_csv(here::here("data", "plot_data.csv"), show_col_types = FALSE)
-pcr <- read.csv(here::here("data", "PCR_results.csv"))
+collections <- readRDS(here::here("data", "plot_data.rds"))
+pcr <- readRDS(here::here("data", "PCR_results.rds"))
 
 pcr_indicators <- c("bor.trans", "ap.trans", "rh.trans")
 
@@ -117,7 +119,7 @@ radius. Bison contribute to cattle density and grazing pressure. The
 `cattle_pres` indicator uses cattle dung counts.
 
 ```{r grazer-density}
-dung <- read.csv(here::here("data", "dung_counts.csv"))
+dung <- readRDS(here::here("data", "dung_counts.rds"))
 grazers <- c("roedeer", "fallowdeer", "cattle", "horse", "sheep", "rabbit", "hare")
 dung_area_km2 <- 4 * pi * 5^2 / 1e6
 
@@ -204,10 +206,7 @@ moss_codes <- c(
   "GSM", "BMOS", "RuigHM", "HM", "GLM", "SPHM", "DST"
 )
 
-veg <- read.csv(
-  here::here("data", "sampling_point_data.csv"),
-  colClasses = c(plotnr = "character", Point = "character")
-) %>%
+veg <- readRDS(here::here("data", "sampling_point_data.rds")) %>%
   filter(!is.na(Height)) %>%
   mutate(
     across(all_of(c(plant_columns, tree_columns)), ~ replace(.x, .x %in% moss_codes, "MOSS")),
@@ -215,7 +214,7 @@ veg <- read.csv(
     Canopy = if_else(Canopy == "yes", 1, 0)
   )
 
-plant_definitions <- read.csv(here::here("data", "vegtypes_definitions.csv")) %>%
+plant_definitions <- readRDS(here::here("data", "vegtypes_definitions.rds")) %>%
   mutate(
     functional.type = case_when(
       functional.type %in% c("lichen", "moss") ~ "moss&lichen",
@@ -240,7 +239,7 @@ veg <- veg %>%
 Compare adjusted vegetation height across recorded datalogger habitats.
 
 ```{r logger-heights, fig.width=10, fig.height=5}
-log.veg <- read.csv(here::here("data", "loggers_veg.csv")) %>%
+log.veg <- readRDS(here::here("data", "loggers_veg.rds")) %>%
   filter(!is.na(Height)) %>%
   mutate(
     across(all_of(c(plant_columns, tree_columns, "Canopy")), factor),

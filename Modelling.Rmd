@@ -15,7 +15,7 @@ Authors: Clara F. Köhler, Anna M. Rombouts, Marieta A.H. Braks,
 Elisabeth S. Bakker, Manoj Fonville, Hein Sprong, Helen J. Esser
 
 The analysis proceeds from density of nymphs (DON), to nymphal infection
-prevalence (NIP), to density of infected nymphs (DIN). It uses the project CSV
+prevalence (NIP), to density of infected nymphs (DIN). It uses the compressed RDS
 files through the shared preparation workflow in `dataprep.Rmd`.
 
 
